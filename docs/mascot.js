@@ -7,11 +7,11 @@ const quotes = {
   rest: ['Enjoy your legally sanctioned laziness.', 'Rest day. Finally, a schedule I can personally endorse.'],
   paused: ['The cat is off duty. Take care of yourself.'],
   snooze: ['Sure. Because you have been so incredibly busy.', 'Oh, we are negotiating with a cat now?', 'Pressing snooze is your most consistent form of exercise.'],
-  goal: ['Well, shit. You actually did everything you said you would. This is inconvenient for my brand.'],
-  near: ['Apparently, we are capable of functioning.'],
-  half: ['Not terrible, but let us not start writing your autobiography.'],
-  some: ['Some workouts occurred. The rest appear to have been conceptual.'],
-  none: ['I have reviewed the evidence. There is no evidence.'],
+  snoozed: ['The prosecution has granted a brief recess.'],
+  goal: ['Goal met. I had a whole speech prepared about your excuses.', 'Well, shit. You actually hit your goal. This is inconvenient for my brand.'],
+  onPace: ['The week is still in play. I will withhold judgment. Briefly.'],
+  missed: ['A workout window came and went. The next one is still on the calendar.'],
+  lastWindow: ['The scheduled windows are all closed. I will be reviewing your calendar with great interest.'],
 };
 const softer = {shitshow:'circus', shit:'wow', ass:'butt'};
 

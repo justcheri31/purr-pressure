@@ -35,6 +35,8 @@ p { margin: .64rem 0; }
 .pill { color: var(--ink); background: var(--lime); border-radius: 2rem; padding: .25rem .5rem; font-size: .72rem; font-weight: 800; white-space: nowrap; }
 .row { display: flex; gap: .55rem; align-items: end; }
 .row > * { flex: 1 1 0; min-width: 0; }
+.plan-actions { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .55rem; }
+.plan-actions button { flex: 0 1 auto; font-size: .85rem; }
 button, input, select, textarea { font: inherit; }
 button { padding: .52rem .72rem; min-height: 44px; border: 1px solid var(--purple-dark); border-radius: .65rem; color: white; background: var(--purple); font-weight: 730; cursor: pointer; }
 button:disabled { opacity: .53; cursor: default; }
@@ -58,6 +60,8 @@ details form > .row:last-child { margin-top: .6rem; }
 .day b, .metrics b { display: block; font-size: 1.14rem; }
 .day.done { background: var(--lime); }
 .day.rest { background: #ede9e5; color: #595469; }
+.day.missed { background: #fff0f3; color: #8c2140; }
+.day.optional { background: #f8f5fa; color: var(--muted); }
 .day.today { box-shadow: inset 0 0 0 2px var(--purple-dark); }
 .workout { align-items: start; padding: .7rem 0; border-bottom: 1px solid #ddd4e6; }
 .workout:last-child { border-bottom: 0; }

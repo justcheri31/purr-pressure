@@ -1,5 +1,6 @@
 import { projectUrl, publishableKey, pushPublicKey } from './config.js';
-import { lines, cat } from './mascot.js';
+import { lines, cat } from './mascot.js?v=2';
+import { clock, isRestDay, minuteOfDay, qualifies, summarizeWeek, workoutPlan } from './coaching.js';
 
 const db = window.supabase.createClient(projectUrl, publishableKey, {
   auth: {detectSessionInUrl: false, storageKey: 'purr-pressure-session'},
@@ -15,7 +16,7 @@ let invite = fragment.get('invite');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 let user, prefs, workouts = [], plans = [];
 let currentTab = 'Home';
-let toastTimer, installPrompt;
+let toastTimer, snoozeTimer, installPrompt;
 let busy = false;
 
 const worker = 'serviceWorker' in navigator
@@ -44,64 +45,39 @@ function check(result) {
   return result.data;
 }
 
-function localNow() {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: prefs.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(new Date());
-  const time = Object.fromEntries(parts.map(({type, value}) => [type, value]));
-  return {day: `${time.year}-${time.month}-${time.day}`, minutes: Number(time.hour) * 60 + Number(time.minute)};
-}
-
-const calendarDate = day => new Date(`${day}T12:00:00Z`);
+const localNow = () => clock(new Date(), prefs.timezone);
 const timeLabel = time => time.slice(0, 5);
-const minuteOfDay = time => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
-const rest = day => prefs.rest_days.includes(calendarDate(day).getUTCDay());
-const qualifies = workout => prefs.activities.includes(workout.activity) && workout.minutes >= prefs.minimum_minutes;
-const done = day => workouts.some(workout => workout.day === day && qualifies(workout));
 const planRow = day => plans.find(plan => plan.day === day);
+const rest = day => isRestDay(day, prefs, planRow(day));
+const done = day => workouts.some(workout => workout.day === day && qualifies(workout, prefs));
+const todayPlan = day => workoutPlan(prefs, planRow(day));
+const snoozeTarget = () => new Date(Math.ceil(Date.now() / 60000 + 30) * 60000);
 
-function todayPlan(day) {
-  const row = planRow(day);
-  return {
-    activity: row?.activity ?? prefs.activities[0],
-    plan_time: row?.plan_time ?? prefs.plan_time,
-    minutes: row?.minutes ?? Math.max(30, prefs.minimum_minutes),
-  };
+function week(now, offset = 0) {
+  return summarizeWeek({now, preferences: prefs, workouts, plans, offset});
 }
 
-function week(offset = 0) {
-  const monday = calendarDate(localNow().day);
-  monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7) + offset * 7);
-  const days = Array.from({length: 7}, (_, i) => {
-    const day = new Date(monday);
-    day.setUTCDate(day.getUTCDate() + i);
-    return day.toISOString().slice(0, 10);
-  });
-  const logged = workouts.filter(workout => days.includes(workout.day));
-  const planned = plans.filter(plan => days.includes(plan.day));
-  return {
-    days, count: days.filter(done).length,
-    minutes: logged.reduce((sum, workout) => sum + workout.minutes, 0),
-    snoozes: planned.reduce((sum, plan) => sum + plan.snoozes, 0),
-    reschedules: planned.reduce((sum, plan) => sum + plan.reschedules, 0),
-    alternatives: planned.filter(plan => plan.is_alternative && done(plan.day)).length,
-  };
+function canSnooze(now, target) {
+  const then = clock(target, prefs.timezone);
+  return then.day === now.day && then.minutes >= minuteOfDay(prefs.wake_time) && then.minutes < minuteOfDay(prefs.bedtime);
 }
 
 function displayWeek(weekData, today) {
-  return `<div class="days">${weekData.days.map((day, i) => {
-    const status = done(day) ? 'done' : rest(day) ? 'rest' : '';
+  return `<div class="days">${weekData.days.map(({day, status}, i) => {
+    const display = weekData.goalMet && status === 'pending' ? 'optional' : status;
     const label = weekdays[(i + 1) % 7];
-    const hint = status === 'done' ? 'Workout complete' : status === 'rest' ? 'Rest day' : 'Workout pending';
-    return `<div class="day ${status} ${day === today ? 'today' : ''}" aria-label="${label} ${Number(day.slice(-2))}, ${hint}">${label}<b>${status === 'done' ? '✓' : status === 'rest' ? '–' : Number(day.slice(-2))}</b></div>`;
+    const hints = {done: 'Workout complete', rest: 'Rest day', missed: 'Workout missed', pending: 'Workout pending', optional: 'Optional workout'};
+    const symbol = {done: '✓', rest: '–', missed: '×'}[display] ?? Number(day.slice(-2));
+    return `<div class="day ${display} ${day === today ? 'today' : ''}" aria-label="${label} ${Number(day.slice(-2))}, ${hints[display]}">${label}<b>${symbol}</b></div>`;
   }).join('')}</div>`;
 }
 
-function mood(now, plan) {
+function mood(now, plan, stats, snoozed) {
+  if (stats.goalMet) return 'goal';
   if (done(now.day)) return 'done';
   if (rest(now.day)) return 'rest';
   if (prefs.paused) return 'paused';
+  if (snoozed) return 'snoozed';
   const minutesLate = now.minutes - minuteOfDay(plan.plan_time);
   if (minutesLate < 0) return 'morning';
   if (minutesLate < prefs.reminder_interval) return 'due';
@@ -113,42 +89,58 @@ function choice(options, selected) {
 }
 
 function home(now, plan, stats) {
-  const feeling = mood(now, plan);
-  const statuses = {done: 'Complete', rest: 'Rest day', paused: 'Reminders paused'};
-  const status = statuses[feeling] ?? 'Pending';
+  const row = planRow(now.day);
+  const resting = rest(now.day);
+  const complete = done(now.day);
+  const snooze = new Date(row?.snooze_until ?? 0);
+  const snoozed = !stats.goalMet && !complete && !resting && !prefs.paused && snooze.getTime() > Date.now();
+  const feeling = mood(now, plan, stats, snoozed);
+  const status = complete ? 'Complete' : resting ? 'Rest day' : stats.goalMet ? 'Goal met' : prefs.paused ? 'Reminders paused' : snoozed ? 'Snoozed' : 'Pending';
   const message = lines(feeling, prefs, now.minutes + Number(now.day.slice(-2)));
   const name = prefs.display_name ? `Hey, ${html(prefs.display_name)}.` : 'Your trainer has thoughts.';
-  const snoozed = new Date(planRow(now.day)?.snooze_until).getTime() > Date.now();
-  return `<section class="hero"><small>Mr. Meow-scles</small>${cat(['done','rest','paused'].includes(feeling))}<small>${name}</small><p>${html(message)}</p></section>
+  const exercise = {Walking: 'walk', Cycling: 'ride', 'Strength training': 'strength session'}[plan.activity];
+  const log = resting || complete ? `<button data-tab="Activity">${complete ? 'Log another workout' : 'Log an optional workout'}</button>` :
+    `<button data-action="quick-log" data-day="${now.day}">Log ${plan.minutes}-min ${exercise}</button><button class="secondary" data-tab="Activity">Edit &amp; log</button>`;
+  const snoozeLabel = snoozed ? new Intl.DateTimeFormat('en', {timeZone: prefs.timezone, hour: 'numeric', minute: '2-digit'}).format(snooze) : '';
+  const canNudge = !complete && !resting && !stats.goalMet && !prefs.paused && !snoozed && canSnooze(now, snoozeTarget());
+  const canShorten = !resting && !complete && plan.minutes > prefs.minimum_minutes;
+  return `<section class="hero"><small>Mr. Meow-scles</small>${cat(['done','rest','paused','goal'].includes(feeling))}<small>${name}</small><p>${html(message)}</p></section>
     <section class="card"><div class="heading-row"><h2>Today's plan</h2><span class="pill">${status}</span></div>
-    ${rest(now.day) ? '<p>Take the day to recover. Any workout you log still counts if it qualifies.</p>' : `<p><b>${html(plan.activity)}</b> · ${timeLabel(plan.plan_time)} · ${plan.minutes} min</p>`}
-    <div class="row"><button data-tab="Activity">Log workout</button><button class="secondary" data-action="snooze" ${['done','rest','paused'].includes(feeling) || snoozed ? 'disabled' : ''}>${snoozed ? 'Snoozed' : 'Snooze 30 min'}</button></div>
+    ${resting ? '<p>Take the day to recover. Any workout you log still counts if it qualifies.</p>' : `<p><b>${html(plan.activity)}</b> · ${timeLabel(plan.plan_time)} · ${plan.minutes} min</p>`}
+    <div class="row">${log}</div>
+    ${snoozed ? `<p class="muted">Next nudge at <b><time datetime="${snooze.toISOString()}">${html(snoozeLabel)}</time></b></p>` : ''}
+    <div class="plan-actions">
+      ${canShorten ? `<button class="secondary" data-action="shorten">Switch to ${prefs.minimum_minutes} min</button>` : ''}
+      ${canNudge ? '<button class="secondary" data-action="snooze">Snooze 30 min</button>' : ''}
+      ${row?.is_rest ? '<button class="secondary" data-action="resume-today">Resume today’s plan</button>' : !resting && !complete ? '<button class="secondary" data-action="rest-today">Rest today</button>' : ''}
+    </div>
     <details><summary>Change today's plan</summary><form data-form="plan">
     <label>Activity<select name="activity">${choice(activities, plan.activity)}</select></label>
     <div class="row"><label>Time<input name="time" type="time" value="${timeLabel(plan.plan_time)}" required></label>
     <label>Minutes<input name="minutes" type="number" min="${prefs.minimum_minutes}" max="600" value="${Math.max(plan.minutes, prefs.minimum_minutes)}" required></label></div>
-    <div class="row"><button class="secondary">Save plan</button><button type="button" class="secondary" data-action="shorten">Shorter plan</button></div></form></details></section>
+    <div class="row"><button class="secondary">Save plan</button></div></form></details></section>
     <section class="card"><div class="heading-row"><h2>This week</h2><b>${stats.count}/${prefs.goal} days</b></div>${displayWeek(stats, now.day)}</section>`;
 }
 
 function activity(day, plan) {
   return `<section class="card"><h2>Log a workout</h2><form data-form="workout">
     <label>Activity<select name="activity">${choice(activities, plan.activity)}</select></label>
-    <label>Duration (minutes)<input name="minutes" type="number" min="1" max="600" value="${prefs.minimum_minutes}" required></label>
+    <label>Duration (minutes)<input name="minutes" type="number" min="1" max="600" value="${plan.minutes}" required></label>
     <label>Date<input name="day" type="date" value="${day}" max="${day}" required></label>
     <label>Notes (optional)<textarea name="notes" rows="2" maxlength="300" placeholder="Evidence of actual effort"></textarea></label>
     <button class="wide">Log workout</button></form><p class="muted">One qualifying workout of at least ${prefs.minimum_minutes} minutes completes the day.</p></section>
-    <section class="card"><h2>Evidence locker</h2>${workouts.length ? workouts.map(workout => `<article class="workout"><div><b>${html(workout.activity)} · ${workout.minutes} min</b><small>${html(workout.day)}${qualifies(workout) ? ' · Qualifies' : ''}</small>${workout.notes ? `<p>${html(workout.notes)}</p>` : ''}</div><button class="danger" data-action="delete" data-id="${workout.id}" aria-label="Delete ${html(workout.activity)} workout from ${html(workout.day)}">Delete</button></article>`).join('') : '<p>No workouts yet. The evidence locker is suspiciously empty.</p>'}</section>`;
+    <section class="card"><h2>Evidence locker</h2>${workouts.length ? workouts.map(workout => `<article class="workout"><div><b>${html(workout.activity)} · ${workout.minutes} min</b><small>${html(workout.day)}${qualifies(workout, prefs) ? ' · Qualifies' : ''}</small>${workout.notes ? `<p>${html(workout.notes)}</p>` : ''}</div><button class="danger" data-action="delete" data-id="${workout.id}" aria-label="Delete ${html(workout.activity)} workout from ${html(workout.day)}">Delete</button></article>`).join('') : '<p>No workouts yet. The evidence locker is suspiciously empty.</p>'}</section>`;
 }
 
 function roast(now, stats) {
-  const ratio = stats.count / prefs.goal;
-  const verdict = ratio >= 1 ? 'goal' : ratio >= 0.8 ? 'near' : ratio >= 0.5 ? 'half' : ratio ? 'some' : 'none';
-  const last = week(-1);
-  const next = stats.snoozes > 2 ? 'Pick a time and put your shoes out ahead of it.' : ratio >= 1 ? 'Repeat the plan that worked.' : 'Pick a specific time and a realistic minimum.';
-  return `<section class="hero"><small>The weekly roast</small>${cat(ratio >= 1)}<p>${html(lines(verdict, prefs, 0))}</p></section>
+  const verdict = stats.goalMet ? 'goal' : !stats.missed ? 'onPace' : stats.open ? 'missed' : 'lastWindow';
+  const last = week(now, -1);
+  const remaining = `${stats.needed} workout ${stats.needed === 1 ? 'day' : 'days'} to go`;
+  const open = `${stats.open} planned ${stats.open === 1 ? 'day still open' : 'days still open'}`;
+  const next = stats.goalMet ? 'Goal met. Extra workouts are optional and goal reminders are off until Monday.' : `${remaining} · ${open}.`;
+  return `<section class="hero"><small>The weekly roast</small>${cat(stats.goalMet)}<p>${html(lines(verdict, prefs, 0))}</p></section>
     <section class="card"><h2>This week so far</h2>${displayWeek(stats, now.day)}<div class="row metrics"><div><b>${stats.count}/${prefs.goal}</b><small>Workout days</small></div><div><b>${stats.minutes}</b><small>Active minutes</small></div><div><b>${stats.snoozes}</b><small>Snoozes</small></div></div>
-    <p>${stats.reschedules} reschedules · ${stats.alternatives} completed alternatives</p><b>Next move</b><p>${next}</p></section>
+    <p>${stats.reschedules} reschedules · ${stats.alternatives} completed alternatives</p><b>${stats.goalMet ? 'Goal met' : 'Next move'}</b><p>${next}</p></section>
     <section class="card"><h2>Last week</h2>${displayWeek(last, now.day)}<p>${last.count} workout days · ${last.minutes} minutes</p></section>`;
 }
 
@@ -169,20 +161,33 @@ function settings() {
     <label class="check"><input name="paused" type="checkbox"${selected(prefs.paused)}> Pause reminders (recovery or vacation)</label>
     <button class="wide">Save settings</button></form></section>
     <section class="card"><h2>Install on your phone</h2><p>On iPhone, open in Safari, choose Share, then Add to Home Screen. Open Purr Pressure from its icon before enabling reminders. Android users can install from their browser menu.</p>${installPrompt ? '<button data-action="install">Install Purr Pressure</button>' : ''}</section>
-    <section class="card"><h2>Reminders</h2><p>Up to three nudges around your planned workout, at randomized times. Reminders pause on rest days or after a qualifying workout.</p><div class="row"><button data-action="enable">Enable on this device</button><button class="secondary" data-action="test">Send a test</button></div><button class="text-button" data-action="disable">Turn off on this device</button></section>
+    <section class="card"><h2>Reminders</h2><p>Up to three randomized nudges around your planned workout. Snooze schedules a nudge in 30 minutes. Nudges stop on rest days, after a qualifying workout, or once you meet your weekly goal.</p><div class="row"><button data-action="enable">Enable on this device</button><button class="secondary" data-action="test">Send a test</button></div><button class="text-button" data-action="disable">Turn off on this device</button></section>
     <section class="card"><h2>Account</h2><p>Your workout history and preferences sync privately across devices.</p><button class="secondary" data-action="logout">Sign out</button></section>`;
 }
 
 function render() {
   if (!prefs) return;
+  clearTimeout(snoozeTimer);
   const now = localNow();
   const plan = todayPlan(now.day);
-  const stats = week();
+  const stats = week(now);
   const views = {Home: () => home(now, plan, stats), Activity: () => activity(now.day, plan), 'Weekly Roast': () => roast(now, stats), Settings: settings};
   screen.innerHTML = views[currentTab]();
   nav.innerHTML = tabs.map(tab => `<button data-tab="${tab}"${currentTab === tab ? ' aria-current="page"' : ''}>${tab}</button>`).join('');
   nav.hidden = false;
+  const untilSnoozeEnds = new Date(planRow(now.day)?.snooze_until ?? 0).getTime() - Date.now();
+  if (currentTab === 'Home' && untilSnoozeEnds > 0) {
+    snoozeTimer = setTimeout(refreshHome, untilSnoozeEnds + 50);
+  }
 }
+
+function refreshHome() {
+  if (currentTab === 'Home' && prefs && !busy && !screen.querySelector('details[open]')) render();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshHome();
+});
 
 function authView(message = '', mode = invite ? 'invite' : 'login') {
   nav.hidden = true;
@@ -255,6 +260,20 @@ async function writePlan(values) {
   render();
 }
 
+async function logWorkout({day, activity, minutes, notes = ''}) {
+  const now = localNow();
+  if (day > now.day) throw new Error('A future workout is still a plan.');
+  const wasMet = week(now).goalMet;
+  const result = await db.from('purr_workouts').insert({day, activity, minutes, notes});
+  if (result.error?.code === '23505') throw new Error('That identical workout is already logged.');
+  check(result);
+  await reload();
+  currentTab = 'Home';
+  render();
+  const newGoal = !wasMet && week(now).goalMet;
+  notify(newGoal ? lines('goal', prefs, workouts.length) : done(day) ? lines('done', prefs, workouts.length) : 'Workout logged. The daily minimum still awaits.');
+}
+
 async function saveSettings(form) {
   const days = form.getAll('rest').map(Number);
   const qualifyingActivities = form.getAll('activity');
@@ -287,20 +306,11 @@ const submit = {
     const previous = planRow(day);
     const time = form.get('time');
     if (time < timeLabel(prefs.wake_time) || time >= timeLabel(prefs.bedtime)) throw new Error('Pick a workout time within waking hours.');
-    await writePlan({activity: form.get('activity'), plan_time: time, minutes: Number(form.get('minutes')), snooze_until: null, is_alternative: false, reschedules: (previous?.reschedules ?? 0) + Number(Boolean(previous?.activity))});
+    const moved = time !== timeLabel(todayPlan(day).plan_time);
+    await writePlan({activity: form.get('activity'), plan_time: time, minutes: Number(form.get('minutes')), snooze_until: null, is_alternative: false, reschedules: (previous?.reschedules ?? 0) + Number(moved)});
     notify('A plan. Revolutionary.');
   },
-  workout: async form => {
-    const day = form.get('day');
-    if (day > localNow().day) throw new Error('A future workout is still a plan.');
-    const result = await db.from('purr_workouts').insert({day, activity: form.get('activity'), minutes: Number(form.get('minutes')), notes: form.get('notes').trim()});
-    if (result.error?.code === '23505') throw new Error('That identical workout is already logged.');
-    check(result);
-    await reload();
-    currentTab = 'Home';
-    render();
-    notify(done(day) ? lines('done', prefs, workouts.length) : 'Workout logged. The daily minimum still awaits.');
-  },
+  workout: form => logWorkout({day: form.get('day'), activity: form.get('activity'), minutes: Number(form.get('minutes')), notes: form.get('notes').trim()}),
 };
 
 async function push(action) {
@@ -328,6 +338,7 @@ async function push(action) {
 }
 
 function resetSessionView() {
+  clearTimeout(snoozeTimer);
   user = prefs = null;
   workouts = [];
   plans = [];
@@ -344,15 +355,36 @@ const actions = {
     check(await db.auth.signOut({scope: 'local'}));
     resetSessionView();
   },
+  'quick-log': async button => {
+    const {day} = localNow();
+    if (button.dataset.day !== day) {
+      render();
+      throw new Error('It’s a new day. Check today’s plan before logging.');
+    }
+    const {activity, minutes} = todayPlan(day);
+    await logWorkout({day, activity, minutes});
+  },
   snooze: async () => {
-    const day = localNow().day;
-    await writePlan({snoozes: (planRow(day)?.snoozes ?? 0) + 1, snooze_until: new Date(Date.now() + 30 * 60000).toISOString()});
+    const now = localNow();
+    const {day} = now;
+    const target = snoozeTarget();
+    if (!canSnooze(now, target)) throw new Error('That nudge would fall outside your reminder hours.');
+    if (rest(day) || done(day) || prefs.paused || week(now).goalMet) return;
+    await writePlan({snoozes: (planRow(day)?.snoozes ?? 0) + 1, snooze_until: target.toISOString()});
     notify(lines('snooze', prefs, planRow(day).snoozes - 1));
   },
   shorten: async () => {
     const plan = todayPlan(localNow().day);
-    await writePlan({...plan, activity: prefs.activities.includes('Walking') ? 'Walking' : prefs.activities[0], minutes: prefs.minimum_minutes, is_alternative: true});
+    await writePlan({...plan, minutes: prefs.minimum_minutes, is_alternative: true});
     notify('Fine. A smaller workout is still a workout.');
+  },
+  'rest-today': async () => {
+    await writePlan({is_rest: true, snooze_until: null});
+    notify('Rest day. The cat is officially off duty.');
+  },
+  'resume-today': async () => {
+    await writePlan({is_rest: false});
+    notify('Today is back on the calendar.');
   },
   delete: async button => {
     if (!confirm('Delete this workout from your private history?')) return;
