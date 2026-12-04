@@ -130,9 +130,16 @@ language sql set search_path = '' as $$
       and randomized.send_at <= c.local_now and randomized.send_at > c.local_now - interval '10 minutes'
       and not exists (select 1 from public.purr_workouts w where w.user_id = c.user_id
         and w.day = c.local_now::date and w.minutes >= c.minimum_minutes and w.activity = any(c.activities))
+  ), next_slot as (
+    select distinct on (d.user_id, d.endpoint, d.day) d.* from due d
+    where not exists (select 1 from public.purr_push_deliveries sent where sent.user_id = d.user_id
+      and sent.endpoint = d.endpoint and sent.day = d.day and sent.slot = d.slot)
+      and (select count(*) from public.purr_push_deliveries sent where sent.user_id = d.user_id
+        and sent.endpoint = d.endpoint and sent.day = d.day and sent.slot not like 'test-%') < 3
+    order by d.user_id, d.endpoint, d.day, d.sequence desc
   ), claimed as (
     insert into public.purr_push_deliveries (user_id, endpoint, day, slot)
-    select d.user_id, d.endpoint, d.day, d.slot from due d
+    select d.user_id, d.endpoint, d.day, d.slot from next_slot d
     on conflict do nothing returning purr_push_deliveries.user_id, purr_push_deliveries.endpoint,
       purr_push_deliveries.day, purr_push_deliveries.slot
   )
